@@ -1,0 +1,151 @@
+<!-- ... existing code ... -->
+      <!-- Indicador de guardado/estado -->
+      <button type="button" onclick="showSyncDiagnostic()" class="flex items-center gap-1.5 bg-white/15 px-2.5 py-1 rounded-full shrink-0 active:scale-95 transition" title="Estado de sincronización en la nube">
+        <span id="sync-status-dot" class="w-2 h-2 rounded-full bg-amber-300"></span>
+        <span id="sync-status-text" class="text-[10px] font-bold uppercase tracking-wide">Local</span>
+      </button>
+    </div>
+  </header>
+<!-- ... existing code ... -->
+    let scannerStarting = false;
+    let currentBarcodeItem = null;
+    let isApplyingRemoteState = false;
+    let syncSaveTimer = null;
+    window._lastSyncMessage = 'Esperando conexión con Firebase...';
+
+    // ==================== PERSISTENCIA SEGURA ====================
+    function loadState() {
+<!-- ... existing code ... -->
+    function saveState() {
+      try {
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+      } catch (e) {
+        console.warn('Error guardando estado:', e);
+      }
+      updateMenuBadges();
+
+      // Subir cambios a Firebase si no vienen de una actualización remota
+      if (!isApplyingRemoteState && typeof window.pushStateToCloud === 'function') {
+        clearTimeout(syncSaveTimer);
+        syncSaveTimer = setTimeout(() => {
+          window.pushStateToCloud(state);
+        }, 180);
+      }
+    }
+
+    function setSyncStatus(label, colorClass, detailMsg) {
+      const text = document.getElementById('sync-status-text');
+      const dot = document.getElementById('sync-status-dot');
+      if (text) text.textContent = label;
+      if (dot) dot.className = `w-2 h-2 rounded-full ${colorClass}`;
+      if (detailMsg) window._lastSyncMessage = detailMsg;
+    }
+
+    function showSyncDiagnostic() {
+      showToast(window._lastSyncMessage || 'Sin información de conexión aún');
+    }
+
+    function refreshCurrentView() {
+      updateMenuBadges();
+      if (currentSection === 'inventario') renderInventory();
+      else if (currentSection === 'pedidos') renderOrders();
+      else if (currentSection === 'resumen') renderSummary();
+      else if (currentSection === 'catalogo') renderCatalog();
+    }
+
+    // ==================== UTILIDADES ====================
+<!-- ... existing code ... -->
+    // ==================== INICIALIZACIÓN ====================
+    window.addEventListener('DOMContentLoaded', () => {
+      loadState();
+      updateGreeting();
+      updateMenuBadges();
+      enterSection('menu');
+    });
+  </script>
+
+  <!-- ==================== SINCRONIZACIÓN FIREBASE FIRESTORE ==================== -->
+  <script type="module">
+    import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.5/firebase-app.js";
+    import { getFirestore, doc, setDoc, onSnapshot } from "https://www.gstatic.com/firebasejs/10.12.5/firebase-firestore.js";
+
+    // Configuración real de tu proyecto Firebase (pueblito-app-e2a21)
+    const firebaseConfig = {
+      apiKey: "AIzaSyAqfF7homGzZH7JTRZiscwGfZG9hMqYWkY",
+      authDomain: "pueblito-app-e2a21.firebaseapp.com",
+      projectId: "pueblito-app-e2a21",
+      storageBucket: "pueblito-app-e2a21.firebasestorage.app",
+      messagingSenderId: "286785014419",
+      appId: "1:286785014419:web:67c1b2bebd02e0b8465b66"
+    };
+
+    try {
+      const app = initializeApp(firebaseConfig);
+      const db = getFirestore(app);
+      const stateRef = doc(db, "artifacts", "pueblito-app-e2a21", "public", "state");
+
+      setSyncStatus('Conectando', 'bg-amber-300', 'Conectando con Firestore...');
+
+      // Función global para subir cambios desde saveState()
+      window.pushStateToCloud = async (currentState) => {
+        try {
+          setSyncStatus('Guardando', 'bg-amber-300', 'Subiendo cambios a la nube...');
+          await setDoc(stateRef, {
+            catalog: currentState.catalog || [],
+            orders: currentState.orders || [],
+            inventory: currentState.inventory || [],
+            invAlert: currentState.invAlert || { enabled: false, freq: 1, time: '18:00' },
+            orderAlert: currentState.orderAlert || { enabled: false, daysBefore: 5, time: '09:00' },
+            updatedAt: Date.now()
+          });
+          setSyncStatus('Nube OK', 'bg-emerald-300', 'Sincronizado en tiempo real con Firebase');
+        } catch (err) {
+          console.warn('Error subiendo datos a Firebase:', err);
+          const msg = err?.code || err?.message || 'Error desconocido al guardar';
+          setSyncStatus('Local', 'bg-red-300', `Error guardar: ${msg}`);
+          showToast(`Firebase: ${msg}`);
+        }
+      };
+
+      // Escuchar cambios en tiempo real desde cualquier dispositivo
+      onSnapshot(
+        stateRef,
+        (snap) => {
+          if (!snap.exists()) {
+            // Primera vez: subir el estado actual para inicializar la base de datos
+            window.pushStateToCloud(state);
+            return;
+          }
+          const remote = snap.data();
+          isApplyingRemoteState = true;
+          try {
+            state = {
+              catalog: Array.isArray(remote.catalog) ? remote.catalog : state.catalog,
+              orders: Array.isArray(remote.orders) ? remote.orders : state.orders,
+              inventory: Array.isArray(remote.inventory) ? remote.inventory : state.inventory,
+              invAlert: remote.invAlert || state.invAlert,
+              orderAlert: remote.orderAlert || state.orderAlert
+            };
+            localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+            refreshCurrentView();
+            setSyncStatus('Nube OK', 'bg-emerald-300', 'Sincronizado en tiempo real con Firebase');
+          } finally {
+            isApplyingRemoteState = false;
+          }
+        },
+        (error) => {
+          console.warn('Error escuchando Firebase:', error);
+          const msg = error?.code || error?.message || 'Error de conexión';
+          setSyncStatus('Local', 'bg-red-300', `Error leer: ${msg}`);
+          showToast(`Firebase: ${msg}`);
+        }
+      );
+    } catch (e) {
+      console.warn('Firebase no pudo iniciar:', e);
+      const msg = e?.code || e?.message || 'No pudo iniciar';
+      setSyncStatus('Local', 'bg-red-300', `Error inicio: ${msg}`);
+      showToast(`Firebase: ${msg}`);
+    }
+  </script>
+</body>
+</html>
