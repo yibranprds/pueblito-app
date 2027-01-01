@@ -440,5 +440,13 @@
       window.setTvOnline(false);
     }
   </script>
+  <script>
+    // Guarda la página en el equipo para que abra también sin internet.
+    if ('serviceWorker' in navigator && location.protocol === 'https:') {
+      const keep = () => navigator.serviceWorker.controller?.postMessage(performance.getEntriesByType('resource').map(r => r.name));
+      navigator.serviceWorker.addEventListener('message', keep);
+      navigator.serviceWorker.register('sw.js').then(() => setTimeout(keep, 8000)).catch(e => console.warn('Sin internet:', e));
+    }
+  </script>
 </body>
 </html>

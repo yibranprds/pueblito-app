@@ -14,6 +14,8 @@
   <!-- Tailwind CSS -->
   <script src="https://cdn.tailwindcss.com"></script>
   <!-- Fuente Inter -->
+  <link rel="manifest" href="manifest.json" />
+  <link rel="apple-touch-icon" href="icono-192.png" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800;900&family=Montserrat:wght@600;700;800&family=Poppins:wght@700;800&display=swap" rel="stylesheet" />
@@ -1196,7 +1198,7 @@
 
   <!-- ==================== PIE DE VERSIÓN ==================== -->
   <footer class="w-full max-w-lg mx-auto px-4 pb-6 pt-2 text-center">
-    <p class="text-[11px] font-bold tracking-widest uppercase text-gray-400">Pueblito App · v2.36.0</p>
+    <p class="text-[11px] font-bold tracking-widest uppercase text-gray-400">Pueblito App · v2.38.0</p>
   </footer>
 
   <!-- ==================== MENÚ DEL DÍA: ELEGIR PLATILLOS ==================== -->
@@ -1244,6 +1246,21 @@
         <input id="bo-start-number" type="number" inputmode="numeric" min="1" step="1" />
         <button id="bo-start-go" type="submit" class="md-launch"></button>
       </form>
+    </div>
+  </div>
+
+  <!-- ==================== BACK OFFICE: ARCHIVAR ==================== -->
+  <div id="bo-archive" class="md-modal hidden" role="dialog" aria-modal="true" aria-labelledby="bo-archive-title">
+    <div class="md-sheet">
+      <div class="md-sheet-head"><h3 id="bo-archive-title">Archivar ventas viejas</h3><button type="button" class="md-x" onclick="closeBoArchive()" aria-label="Cerrar">✕</button></div>
+      <div class="md-sheet-body md-form">
+        <p id="bo-archive-info" class="bo-note" role="status"></p>
+        <button type="button" id="bo-archive-get" class="md-launch hidden" onclick="downloadBoArchive()">Descargar copia</button>
+        <div id="bo-archive-drop" class="hidden">
+          <label class="bo-check"><input id="bo-archive-sure" type="checkbox" onchange="document.getElementById('bo-archive-go').disabled = !this.checked" /><span>Ya abrí la copia y está completa</span></label>
+          <button type="button" id="bo-archive-go" class="md-launch" style="width:100%" disabled onclick="dropBoArchive()">Borrar de Firebase</button>
+        </div>
+      </div>
     </div>
   </div>
 
@@ -1369,6 +1386,7 @@
         <label for="tk-phone">Teléfono para pedidos (sale al final)</label><input id="tk-phone" type="text" inputmode="tel" maxlength="40" oninput="previewTicket()" />
         <label for="tk-footer">Mensaje al final</label><textarea id="tk-footer" rows="2" maxlength="160" oninput="previewTicket()"></textarea>
         <label class="md-check"><input id="tk-auto" type="checkbox" /> Imprimir en automático al cobrar (en este equipo)</label>
+        <button type="button" id="tk-printer" class="md-soft hidden" onclick="PueblitoApp.settings()">Impresora de esta tablet</button>
         <button type="submit" class="md-launch">Guardar ticket</button>
       </div>
     </form>
@@ -2048,6 +2066,7 @@
       }
       openConfirmModal('Cerrar sesión', 'Se quita la información de este equipo. Todo sigue guardado en la nube.', async () => {
         try { await window.cloudLogout(); } catch (e) { showToast('No se pudo cerrar la sesión'); return; }
+        await window.posClearSaved();
         try { Object.keys(localStorage).filter(k => k.startsWith('pueblito_')).forEach(k => localStorage.removeItem(k)); } catch (e) { /* sin memoria local */ }
         location.reload();
       });
@@ -4660,6 +4679,7 @@
     // Productos y ventas viven aparte del inventario y del resto del estado.
     // Cada uno se sube como documento propio, así dos equipos no se pisan.
     const POS_KEY = 'pueblito_pos_v1';
+    const POS_HOT_KEY = 'pueblito_pos_ventas_v1';
     const POS_KEEP_DAYS = 60;
     const POS_LISTS = { posProducts: 'products', posSales: 'sales', posShifts: 'shifts', posSettings: 'settings' };
     let pos = { products: [], sales: [], shifts: [], settings: [], cart: [], adjust: 0, pending: {}, lastNumber: 0, autoPrint: false };
@@ -4684,7 +4704,7 @@
         const p = JSON.parse(localStorage.getItem(POS_KEY) || '{}');
         pos = {
           products: Array.isArray(p.products) ? p.products : [],
-          sales: Array.isArray(p.sales) ? p.sales : [],
+          sales: posMergeSales(Array.isArray(p.sales) ? p.sales : [], JSON.parse(localStorage.getItem(POS_HOT_KEY) || '[]')),
           shifts: Array.isArray(p.shifts) ? p.shifts : [],
           settings: Array.isArray(p.settings) ? p.settings : [],
           ...posUpgradeCart(p),
@@ -4700,19 +4720,125 @@
     const posBefore = (kind, r, at = posStartAt()) => (kind === 'posSales' ? r.createdAt : kind === 'posShifts' ? r.openedAt : Infinity) < at;
     const posCloudRows = {}; // lo último que mandó la nube, por si se regresa lo anterior
 
-    function posStore() {
-      // En el equipo solo se quedan las ventas recientes; las que faltan de subir nunca se quitan.
+    // En la memoria rápida del equipo caben unas 7,000 ventas. Ahí van solo las de hoy, las del turno y las que faltan de subir;
+    // las demás se guardan en la base del navegador (IndexedDB), donde caben meses.
+    function posHotSales() {
+      const recent = Date.now() - 36 * 3600000, shift = pos.shifts.find(s => !s.closedAt)?.id;
+      return pos.sales.filter(s => s.createdAt >= recent || s.refundedAt >= recent || (shift && s.shiftId === shift) || pos.pending['posSales/' + s.id]);
+    }
+    function posStore(sales = false) {
       const cutoff = Date.now() - POS_KEEP_DAYS * 86400000, start = posStartAt();
-      pos.sales = pos.sales.filter(s => (s.createdAt >= cutoff && !posBefore('posSales', s, start)) || pos.pending['posSales/' + s.id]);
+      if (sales) pos.sales = pos.sales.filter(s => !posBefore('posSales', s, start) || pos.pending['posSales/' + s.id]);
       pos.shifts = pos.shifts.filter(s => ((!s.closedAt || s.openedAt >= cutoff) && !posBefore('posShifts', s, start)) || pos.pending['posShifts/' + s.id]);
       try {
-        localStorage.setItem(POS_KEY, JSON.stringify(pos));
+        if (sales) localStorage.setItem(POS_HOT_KEY, JSON.stringify(posHotSales()));
+        localStorage.setItem(POS_KEY, JSON.stringify({ ...pos, sales: undefined }));
         return true;
       } catch (e) {
         console.warn('Error guardando punto de venta:', e);
         return false;
       }
     }
+    // De cada venta queda la versión más nueva.
+    function posMergeSales(a, b) {
+      const all = new Map(a.map(s => [s.id, s]));
+      b.forEach(s => { const x = all.get(s.id); if (!x || Number(s.updatedAt || 0) > Number(x.updatedAt || 0)) all.set(s.id, s); });
+      return [...all.values()];
+    }
+
+    // ---------- Ventas guardadas en la base del navegador ----------
+    // cursor: hasta dónde se ha bajado de la nube. from: desde qué momento están completas. days: días sueltos más viejos que ya se bajaron.
+    let posDb = null, posMeta = { cursor: 0, from: 0, days: [] };
+    const posKept = new Map(); // id: versión guardada
+    function posDbOpen() {
+      return new Promise(done => {
+        setTimeout(() => done(null), 4000);
+        try {
+          const q = indexedDB.open('pueblito_ventas', 1);
+          q.onupgradeneeded = () => { q.result.createObjectStore('ventas', { keyPath: 'id' }); q.result.createObjectStore('datos'); };
+          q.onsuccess = () => done(q.result);
+          q.onerror = () => done(null);
+        } catch (e) { done(null); }
+      });
+    }
+    // Las ventas y el punto hasta donde se bajó se guardan juntos: si algo falla, se vuelven a pedir.
+    function posKeep(rows, meta = {}) {
+      Object.assign(posMeta, meta);
+      if (!posDb) return;
+      const fresh = rows.filter(r => r && r.id && posKept.get(r.id) !== r.updatedAt);
+      try {
+        const tx = posDb.transaction(['ventas', 'datos'], 'readwrite'), box = tx.objectStore('ventas');
+        fresh.forEach(r => { box.put(r); posKept.set(r.id, r.updatedAt); });
+        const edge = posDayIso(Date.now() - POS_KEEP_DAYS * 86400000);
+        tx.objectStore('datos').put({ ...posMeta, days: posMeta.days.filter(d => d > edge) }, 'meta');
+        tx.onabort = tx.onerror = () => { console.warn('Ventas guardadas:', tx.error); fresh.forEach(r => posKept.delete(r.id)); };
+      } catch (e) { console.warn('Ventas guardadas:', e); }
+    }
+    window.posKeep = posKeep;
+    window.posMetaNow = () => ({ ...posMeta, saved: !!posDb });
+    window.posClearSaved = () => new Promise(done => {
+      if (!posDb) { done(); return; }
+      setTimeout(done, 2000);
+      const tx = posDb.transaction(['ventas', 'datos'], 'readwrite');
+      tx.objectStore('ventas').clear();
+      tx.objectStore('datos').clear();
+      tx.oncomplete = tx.onabort = () => done();
+    });
+    async function posLoadSaved() {
+      posDb = await posDbOpen();
+      if (!posDb) return;
+      const read = (box, how, key) => new Promise((yes, no) => { const q = posDb.transaction(box).objectStore(box)[how](key); q.onsuccess = () => yes(q.result); q.onerror = () => no(q.error); });
+      try {
+        const [rows, meta] = await Promise.all([read('ventas', 'getAll'), read('datos', 'get', 'meta')]);
+        if (meta) posMeta = { ...posMeta, ...meta };
+        const cutoff = Date.now() - POS_KEEP_DAYS * 86400000, start = posStartAt(), old = s => Math.max(s.createdAt || 0, s.refundedAt || 0) < cutoff;
+        rows.forEach(s => posKept.set(s.id, s.updatedAt));
+        const gone = rows.filter(old);
+        if (gone.length) { const box = posDb.transaction('ventas', 'readwrite').objectStore('ventas'); gone.forEach(s => box.delete(s.id)); }
+        const had = pos.sales.length;
+        pos.sales = posMergeSales(rows.filter(s => !old(s) && !posBefore('posSales', s, start)), pos.sales);
+        posKeep(pos.sales);
+        if (pos.sales.length !== had && currentSection !== 'caja') renderPosCurrent(true);
+      } catch (e) { console.warn('Ventas guardadas:', e); posDb = null; }
+    }
+    const posDayStart = iso => new Date(iso + 'T00:00:00').getTime();
+    // Revisa que estén las ventas de esas fechas y, si faltan, las pide a la nube. Regresa el aviso que va en pantalla.
+    const posAsk = { key: '', note: '' };
+    function posNeedDays(from, to) {
+      const today = getTodayIso(), since = posMeta.from || Date.now() - (POS_KEEP_DAYS - 1) * 86400000, start = posStartAt(), known = new Set(posMeta.days), missing = [], filed = new Set(boArchived()), shown = new Set();
+      for (let d = from; d <= to && d <= today && posDayStart(d) < since; d = boShift(d, 1)) {
+        if (filed.has(d.slice(0, 7))) shown.add(d.slice(0, 7));
+        else if (!known.has(d) && posDayStart(boShift(d, 1)) > start) missing.push(d);
+      }
+      if (!missing.length) return shown.size ? `Archivado: ${[...shown].map(boMonthName).join(', ')}. Esas ventas están en los archivos que descargaste.` : '';
+      if (missing.length > 31) return 'Faltan ventas en este total. Para verlas completas, elige hasta 31 días a la vez.';
+      const key = missing[0] + missing[missing.length - 1];
+      if (posAsk.key === key) return posAsk.note;
+      Object.assign(posAsk, { key, note: 'Buscando ventas anteriores…' });
+      const fail = text => {
+        if (posAsk.key !== key) return;
+        posAsk.note = text;
+        setTimeout(() => { if (posAsk.key === key) posAsk.key = ''; }, 15000);
+        posShowDays();
+      };
+      if (!window.cloudSales || !navigator.onLine) setTimeout(() => fail('Sin internet: faltan ventas de estas fechas.'), 0);
+      else window.cloudSales(posDayStart(missing[0]), posDayStart(boShift(missing[missing.length - 1], 1)) - 1).then(rows => {
+        posAddSales(rows, { days: [...new Set([...posMeta.days, ...missing])] });
+        if (posAsk.key === key) posAsk.key = '';
+        posShowDays();
+      }, e => { console.warn('Ventas anteriores:', e); fail('No se pudieron traer todas las ventas de estas fechas.'); });
+      return posAsk.note;
+    }
+    function posShowDays() { if (currentSection === 'backoffice') renderBackOffice(); else if (currentSection === 'posventas') renderPosSales(); }
+    // Ventas pedidas aparte; no cambian lo último que mandó la nube.
+    function posAddSales(rows, meta) {
+      const last = posCloudRows.posSales;
+      window.posApplyRemote('posSales', rows);
+      posCloudRows.posSales = last;
+      posKeep(rows, meta);
+    }
+    window.posAddSales = posAddSales;
+    const posTopNumber = (since = 0) => pos.sales.reduce((n, s) => (s.createdAt >= since ? Math.max(n, Number(s.number) || 0) : n), 0);
 
     function posPut(kind, record) {
       const list = pos[POS_LISTS[kind]];
@@ -4724,25 +4850,27 @@
       delete record.seed;
       if (idx >= 0) list[idx] = record; else list.push(record);
       pos.pending[key] = record.updatedAt;
-      if (!posStore()) {
-        const at = list.indexOf(record);
-        if (previous) list[at] = previous; else list.splice(at, 1);
+      const sale = kind === 'posSales';
+      if (!posStore(sale)) {
+        const now = pos[POS_LISTS[kind]], at = now.indexOf(record);
+        if (at >= 0) { if (previous) now[at] = previous; else now.splice(at, 1); }
         if (wasPending) pos.pending[key] = wasPending; else delete pos.pending[key];
+        if (sale) posStore(true);
         showToast('No se pudo guardar: memoria del equipo llena');
         return false;
       }
+      if (sale) posKeep([record]);
       if (typeof window.pushPosToCloud === 'function') window.pushPosToCloud(kind, record);
       if (kind === 'posProducts') posProductsChanged();
       return true;
     }
 
     window.posStartAt = posStartAt;
-    window.posHasSales = () => pos.sales.length > 0;
     window.posMarkSynced = (kind, id, updatedAt) => {
       const key = `${kind}/${id}`;
       if (pos.pending[key] !== updatedAt) return;
       delete pos.pending[key];
-      posStore();
+      posStore(kind === 'posSales' && pos.sales.some(s => s.id === id && posBefore(kind, s)));
       // Lo que otro equipo cambió mientras esto subía se había dejado para después.
       const newer = (posCloudRows[kind] || []).filter(r => r.id === id && r.updatedAt > updatedAt);
       if (newer.length) { const rows = posCloudRows[kind]; window.posApplyRemote(kind, newer); posCloudRows[kind] = rows; }
@@ -4766,7 +4894,7 @@
         if (idx !== undefined) list[idx] = r; else { at.set(r.id, list.length); list.push(r); }
       });
       if (!changed) return;
-      posStore();
+      posStore(kind === 'posSales');
       if (posStartAt() !== start) posRestarted(posStartAt() < start);
       if (kind === 'posProducts') posProductsChanged();
       // Una venta o un turno de otro equipo no cambia los botones de la caja: redibujarlos haría perder toques.
@@ -4775,9 +4903,9 @@
 
     // Cambió desde cuándo cuentan las ventas: se vuelve a armar la lista con lo que mandó la nube.
     function posRestarted(wider = false) {
-      posStore();
+      posStore(true);
       ['posSales', 'posShifts'].forEach(kind => { if (posCloudRows[kind]) window.posApplyRemote(kind, posCloudRows[kind]); });
-      bo.old = null;
+      posAsk.key = '';
       if (wider && window.posLoadAllSales) window.posLoadAllSales();
       if (currentSection === 'caja') renderPosCurrent(true); else refreshCurrentView();
     }
@@ -5040,7 +5168,7 @@
     // El siguiente es uno más que el más alto que conoce este equipo, contando lo que llegó de los demás.
     function posPeekNumber() {
       const f = posFolios();
-      return Math.max(f.next - 1, pos.folioAt === f.at ? pos.lastNumber : 0, ...pos.sales.filter(s => s.createdAt >= f.at).map(s => Number(s.number) || 0)) + 1;
+      return Math.max(f.next - 1, pos.folioAt === f.at ? pos.lastNumber : 0, posTopNumber(f.at)) + 1;
     }
     function posNextNumber() {
       pos.lastNumber = posPeekNumber();
@@ -5209,7 +5337,94 @@
         ${sum.from ? `<div>Tickets: ${posFolio(sum.from)} a ${posFolio(sum.to)}</div>` : ''}${tkLine}
         ${shiftRows(s).map(([a, b, strong]) => strong ? `<div style="font-weight:900;">${tkRow(escapeHtml(a), escapeHtml(b))}</div>` : tkRow(escapeHtml(a), escapeHtml(b))).join('')}`);
     }
+    // ---------- App de Android: el ticket se dibuja aquí y la app solo lo manda a la impresora ----------
+    const TICKET_DOTS = 384; // ancho que imprime una impresora de 58 mm
+    async function ticketCanvas(html) {
+      const box = document.createElement('div'), k = 2, width = TICKET_DOTS / k;
+      box.style.cssText = `position:absolute;left:0;top:0;visibility:hidden;box-sizing:border-box;width:${width}px;color:#000;font:600 11.6px/1.3 Montserrat,Arial,sans-serif;`;
+      box.innerHTML = html;
+      document.body.appendChild(box);
+      try {
+        await Promise.all([...box.querySelectorAll('img')].map(i => i.decode().catch(() => {})));
+        await Promise.race([Promise.all([600, 700, 800].map(w => document.fonts.load(`${w} 12px Montserrat`))).catch(() => {}), new Promise(r => setTimeout(r, 1500))]);
+        const o = box.getBoundingClientRect(), canvas = document.createElement('canvas');
+        canvas.width = TICKET_DOTS;
+        canvas.height = Math.ceil(o.height * k);
+        const c = canvas.getContext('2d', { willReadFrequently: true });
+        c.fillStyle = '#fff';
+        c.fillRect(0, 0, canvas.width, canvas.height);
+        c.scale(k, k);
+        c.translate(-o.left, -o.top);
+        c.fillStyle = c.strokeStyle = '#000';
+        for (const el of box.querySelectorAll('*')) {
+          const r = el.getBoundingClientRect(), line = parseFloat(getComputedStyle(el).borderTopWidth);
+          if (el.tagName === 'IMG' && el.naturalWidth) c.drawImage(el, r.left, r.top, r.width, r.height);
+          if (line) { c.lineWidth = line; c.setLineDash([5, 4]); c.beginPath(); c.moveTo(r.left, r.top + line / 2); c.lineTo(r.right, r.top + line / 2); c.stroke(); }
+        }
+        const walk = document.createTreeWalker(box, NodeFilter.SHOW_TEXT), range = document.createRange();
+        const draw = (node, from, to) => {
+          range.setStart(node, from);
+          range.setEnd(node, to);
+          const rects = range.getClientRects();
+          if (rects.length > 1 && to - from > 1) { for (let i = from; i < to; i++) draw(node, i, i + 1); return; } // palabra partida en dos renglones
+          if (rects[0]) c.fillText(node.data.slice(from, to), rects[0].left, rects[0].top + c.measureText('H').fontBoundingBoxAscent);
+        };
+        while (walk.nextNode()) {
+          const f = getComputedStyle(walk.currentNode.parentElement);
+          c.font = `${f.fontWeight} ${f.fontSize} ${f.fontFamily}`;
+          for (const m of walk.currentNode.data.matchAll(/\S+/g)) draw(walk.currentNode, m.index, m.index + m[0].length);
+        }
+        return canvas;
+      } finally { box.remove(); }
+    }
+    // Órdenes ESC/POS: el dibujo en puntos blancos y negros, en tramos cortos.
+    function ticketBytes(canvas) {
+      const w = canvas.width, h = canvas.height, row = w / 8, px = canvas.getContext('2d').getImageData(0, 0, w, h).data;
+      const out = [0x1b, 0x40];
+      for (let y = 0; y < h; y += 120) {
+        const n = Math.min(120, h - y);
+        out.push(0x1d, 0x76, 0x30, 0, row, 0, n, 0);
+        for (let r = y; r < y + n; r++) for (let b = 0; b < row; b++) {
+          let v = 0;
+          for (let i = 0; i < 8; i++) { const p = (r * w + b * 8 + i) * 4; if (px[p] * 0.3 + px[p + 1] * 0.59 + px[p + 2] * 0.11 < 165) v |= 128 >> i; }
+          out.push(v);
+        }
+      }
+      out.push(0x1b, 0x64, 4); // papel de más para poder cortar
+      return Uint8Array.from(out);
+    }
+    const toBase64 = bytes => { let t = ''; for (let i = 0; i < bytes.length; i += 8192) t += String.fromCharCode(...bytes.subarray(i, i + 8192)); return btoa(t); };
+    window.appMessage = text => showToast(text); // avisos de la app: impresora apagada, archivo guardado
+    // Botón "atrás" de la tablet: cierra lo abierto o regresa al inicio. false = no hay a dónde regresar.
+    window.appBack = () => {
+      if (document.body.classList.contains('locked')) return false;
+      const open = [...document.querySelectorAll('.md-modal, [id$="-modal"]')].filter(x => !x.classList.contains('hidden')).pop();
+      if (open) { (open.querySelector('.md-x, [aria-label="Cerrar"]') || open.querySelector('[onclick^="close"], [onclick^="cancel"]'))?.click(); return true; }
+      if (currentSection === 'menu') return false;
+      enterSection('menu');
+      return true;
+    };
+    if (window.PueblitoApp) {
+      const app = window.PueblitoApp;
+      const readBlob = blob => new Promise((ok, no) => { const r = new FileReader(); r.onload = () => ok(String(r.result).split(',')[1] || ''); r.onerror = no; r.readAsDataURL(blob); });
+      const click = HTMLAnchorElement.prototype.click;
+      HTMLAnchorElement.prototype.click = function () {
+        if (!this.download || !/^(blob|data):/.test(this.href)) return click.call(this);
+        const name = this.download;
+        fetch(this.href).then(r => r.blob()).then(async b => app.saveFile(name, b.type || 'application/octet-stream', await readBlob(b))).catch(() => showToast('No se pudo guardar el archivo'));
+      };
+      navigator.canShare = d => !!d?.files?.length;
+      navigator.share = async d => app.shareFile(d.files[0].name, d.files[0].type, await readBlob(d.files[0]));
+      window.print = () => app.printPage();
+      document.getElementById('tk-printer').classList.remove('hidden');
+    }
+
+    let paperQueue = Promise.resolve();
     async function printPaper(html) {
+      if (window.PueblitoApp) {
+        paperQueue = paperQueue.then(async () => window.PueblitoApp.print(toBase64(ticketBytes(await ticketCanvas(html))))).catch(e => { console.warn('Ticket:', e); showToast('No se pudo imprimir el ticket'); });
+        return;
+      }
       const area = document.getElementById('ticket-58-print-area');
       area.innerHTML = html;
       await Promise.all([...area.querySelectorAll('img')].map(i => i.decode().catch(() => {}))); // sin esto el logo puede salir en blanco
@@ -5551,7 +5766,7 @@
     const BO_OWNERS = ['daniel', 'mama'];
     // Sin cuenta (vista previa o "Usar sin conexión") solo hay datos de este equipo.
     const isOwner = () => !loginUser || BO_OWNERS.includes(loginUser);
-    const bo = { tab: 'resumen', preset: 'semana', from: '', to: '', cat: '', bar: {}, ask: 0, old: null };
+    const bo = { tab: 'resumen', preset: 'semana', from: '', to: '', cat: '', bar: {} };
     const boShift = (iso, n) => { const d = new Date(iso + 'T12:00:00'); d.setDate(d.getDate() + n); return posDayIso(d.getTime()); };
     const BO_PRESETS = {
       hoy: ['Hoy', t => [t, t]], ayer: ['Ayer', t => [boShift(t, -1), boShift(t, -1)]],
@@ -5573,17 +5788,8 @@
     // Ventas de las fechas: el equipo guarda 60 días; lo anterior se pide a la nube.
     function boSales(from, to) {
       const a = new Date(from + 'T00:00:00').getTime(), b = new Date(boShift(to, 1) + 'T00:00:00').getTime() - 1;
-      const old = a < Date.now() - (POS_KEEP_DAYS - 1) * 86400000, key = from + to;
-      const list = new Map(pos.sales.map(s => [s.id, s]));
-      let note = '';
-      if (old && bo.old?.key === key) { bo.old.list.forEach(s => { if (!list.has(s.id)) list.set(s.id, s); }); note = bo.old.note; }
-      else if (old) {
-        note = 'Buscando ventas anteriores…';
-        const ask = ++bo.ask, done = (rows, text) => { if (ask === bo.ask) { bo.old = { key, list: rows, note: text }; if (currentSection === 'backoffice') renderBackOffice(); } };
-        if (!window.cloudSales || !navigator.onLine) setTimeout(() => done([], 'Sin internet: faltan las ventas de hace más de 60 días.'), 0);
-        else window.cloudSales(a, b).then(rows => done(rows, ''), () => done([], 'No se pudieron traer las ventas de hace más de 60 días.'));
-      }
-      const start = posStartAt(), all = [...list.values()].filter(s => !posBefore('posSales', s, start)), inside = ts => ts >= a && ts <= b;
+      const note = posNeedDays(from, to);
+      const start = posStartAt(), all = pos.sales.filter(s => !posBefore('posSales', s, start)), inside = ts => ts >= a && ts <= b;
       return { note, sold: all.filter(s => inside(s.createdAt) && (!s.canceled || s.refundedAt)), back: all.filter(s => s.refundedAt && inside(s.refundedAt)) };
     }
     const boIsAdjust = it => !it.productId && it.size === '';
@@ -5700,8 +5906,98 @@
       return `<div class="bo-one" style="margin-top:16px"><div class="pt-box"><h3>Ajustes</h3>
         <div class="bo-set"><p><b>Siguiente ticket: ${posPeekNumber()}</b><small>La cuenta sigue desde el número que elijas.</small></p><button type="button" class="md-soft" onclick="openBoStart(false)">Cambiar número</button></div>
         <div class="bo-set"><p><b>Empezar en limpio</b><small>${at ? `Las ventas cuentan desde el ${formatDisplayDate(posDayIso(at))}, ${new Date(at).toLocaleTimeString('es-MX', { hour: 'numeric', minute: '2-digit' })}.` : 'Quita las ventas de prueba antes de usar la app de verdad.'}</small></p>
-          ${at ? '<button type="button" class="md-soft" onclick="undoBoStart()">Regresar lo anterior</button>' : ''}<button type="button" class="md-soft" onclick="openBoStart(true)">Empezar en limpio</button></div></div></div>`;
+          ${at ? '<button type="button" class="md-soft" onclick="undoBoStart()">Regresar lo anterior</button>' : ''}<button type="button" class="md-soft" onclick="openBoStart(true)">Empezar en limpio</button></div>
+        <div class="bo-set"><p><b>Archivar ventas viejas</b><small>Descarga una copia de un mes viejo y lo borra de Firebase para liberar espacio.${boArchived().length ? ` Ya archivados: ${boArchived().map(boMonthName).join(', ')}.` : ''}</small></p><button type="button" class="md-soft" onclick="openBoArchive()">Archivar</button></div></div></div>`;
     }
+    // ---------- Archivar: primero la copia, después se borra de la nube ----------
+    const BO_ARCHIVE_DAYS = 91; // las reglas de Firebase no dejan borrar ventas más nuevas
+    const boArchived = () => Object.keys(pos.settings.find(x => x.id === 'archivo')?.months || {}).sort();
+    const boMonthName = m => new Date(m + '-01T12:00:00').toLocaleDateString('es-MX', { month: 'long', year: 'numeric' });
+    const boNextMonth = m => { const d = new Date(m + '-01T12:00:00'); d.setMonth(d.getMonth() + 1); return posDayIso(d.getTime()).slice(0, 7); };
+    let boArchive = null;
+    function paintBoArchive(text, step) {
+      document.getElementById('bo-archive-info').textContent = text;
+      document.getElementById('bo-archive-get').classList.toggle('hidden', step !== 1);
+      document.getElementById('bo-archive-drop').classList.toggle('hidden', step !== 2);
+    }
+    function closeBoArchive() { if (!boArchive?.busy) document.getElementById('bo-archive').classList.add('hidden'); }
+    async function openBoArchive() {
+      if (!isOwner() || !boCloudReady()) return;
+      const job = boArchive = { busy: false };
+      document.getElementById('bo-archive-sure').checked = false;
+      document.getElementById('bo-archive-go').disabled = true;
+      paintBoArchive('Buscando el mes más viejo…', 0);
+      document.getElementById('bo-archive').classList.remove('hidden');
+      try {
+        const first = await window.cloudOldestSale();
+        if (boArchive !== job) return;
+        const month = first && posDayIso(first.createdAt).slice(0, 7);
+        const ready = month && posDayStart(boNextMonth(month) + '-01') + BO_ARCHIVE_DAYS * 86400000;
+        if (!month) paintBoArchive('No hay ventas guardadas.', 0);
+        else if (ready > Date.now()) paintBoArchive(`Todavía no hay nada que archivar. Lo más viejo es ${boMonthName(month)} y se podrá archivar a partir del ${formatDisplayDate(posDayIso(ready))}.`, 0);
+        else {
+          job.month = month;
+          paintBoArchive(`El mes más viejo es ${boMonthName(month)}. Primero descarga la copia: son dos archivos, uno para Excel y otro de respaldo.`, 1);
+        }
+      } catch (e) { console.warn('Archivar:', e); paintBoArchive('No se pudo revisar. Inténtalo más tarde.', 0); }
+    }
+    function boSaveFile(name, text, type) {
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(new Blob([text], { type }));
+      a.download = name;
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(a.href), 60000);
+    }
+    // Un renglón por artículo. Un texto que empieza con =, + o @ no debe correr como fórmula en Excel.
+    function boSalesCsv(rows) {
+      const cell = v => { const t = typeof v === 'number' ? String(v) : String(v ?? '').replace(/^([=+@\-\t])/, "'$1"); return /[",\n\r]/.test(t) ? `"${t.replace(/"/g, '""')}"` : t; };
+      const lines = [['Ticket', 'Fecha', 'Hora', 'Estado', 'Forma de pago', 'Artículo', 'Tamaño', 'Cantidad', 'Precio', 'Importe', 'Total del ticket']];
+      rows.forEach(s => s.items.forEach((it, i) => lines.push([s.folio, posDayIso(s.createdAt), posTime(s.createdAt), s.refundedAt ? 'Reembolsado' : s.canceled ? 'Cancelado' : 'Cobrado', s.method, it.name, it.size ?? it.unit, it.qty, it.price, posRound(it.price * it.qty), i ? '' : s.total])));
+      return '\ufeff' + lines.map(l => l.map(cell).join(',')).join('\r\n');
+    }
+    async function downloadBoArchive() {
+      const job = boArchive;
+      if (!job?.month || job.busy) return;
+      job.busy = true;
+      paintBoArchive(`Bajando las ventas de ${boMonthName(job.month)}…`, 0);
+      try {
+        const a = posDayStart(job.month + '-01'), b = posDayStart(boNextMonth(job.month) + '-01');
+        job.rows = (await window.cloudSales(a, b - 1)).filter(s => s.createdAt >= a && s.createdAt < b).sort((x, y) => x.createdAt - y.createdAt);
+        const rest = boArchived().includes(job.month) ? '-resto' : '';
+        boSaveFile(`ventas-${job.month}${rest}.csv`, boSalesCsv(job.rows), 'text/csv;charset=utf-8');
+        await new Promise(r => setTimeout(r, 600));
+        boSaveFile(`ventas-${job.month}${rest}.json`, JSON.stringify(job.rows), 'application/json');
+        job.total = posRound(job.rows.filter(s => !s.canceled).reduce((n, s) => n + s.total, 0));
+        paintBoArchive(`Se descargaron ${job.rows.length.toLocaleString('es-MX')} ventas de ${boMonthName(job.month)}, que suman ${posMoney(job.total)}. Abre el archivo de Excel y revisa que esté completo. Guarda los dos en un lugar seguro: al borrar, esas ventas solo quedan ahí.`, 2);
+      } catch (e) {
+        console.warn('Archivar:', e);
+        paintBoArchive('No se pudieron bajar las ventas. No se borró nada. Inténtalo otra vez.', 1);
+      }
+      job.busy = false;
+    }
+    async function dropBoArchive() {
+      const job = boArchive;
+      if (!job?.rows || job.busy || !document.getElementById('bo-archive-sure').checked || !boCloudReady()) return;
+      job.busy = true;
+      const months = { ...(pos.settings.find(x => x.id === 'archivo')?.months || {}) };
+      if (!months[job.month]) months[job.month] = { tickets: job.rows.length, total: job.total, at: Date.now() };
+      let done = 0;
+      try {
+        await window.cloudDropSales(job.rows.map(s => s.id), n => { done = n; paintBoArchive(`Borrando… ${n.toLocaleString('es-MX')} de ${job.rows.length.toLocaleString('es-MX')}`, 0); });
+        if (done) posPut('posSettings', { id: 'archivo', months });
+        const gone = new Set(job.rows.map(s => s.id));
+        pos.sales = pos.sales.filter(s => !gone.has(s.id));
+        posStore(true);
+        renderBackOffice();
+        paintBoArchive(`Listo. ${boMonthName(job.month)} ya está archivado. Si hay otro mes viejo, archívalo mañana para no gastar el límite gratis del día.`, 0);
+      } catch (e) {
+        console.warn('Archivar:', e);
+        if (done) posPut('posSettings', { id: 'archivo', months });
+        paintBoArchive(e?.code === 'permission-denied' ? 'Firebase no dejó borrar: falta publicar las reglas nuevas. Tus ventas siguen ahí.' : `Se borraron ${done} de ${job.rows.length}. Las demás siguen en Firebase: mañana vuelve a tocar Archivar para terminar. Conserva los archivos de hoy.`, 0);
+      }
+      job.busy = false;
+    }
+
     // Para esto todo debe estar en la nube: de ahí se puede regresar.
     function boCloudReady() {
       const ready = navigator.onLine && window.cloudSales && !Object.keys(pos.pending).length && !syncDirty(state, syncBase);
@@ -5712,10 +6008,10 @@
     function openBoStart(clean) {
       if (clean && !boCloudReady()) return;
       boStartClean = clean;
-      const n = state.orders.length, count = (x, one, many) => `${x} ${x === 1 ? one : many}`;
+      const n = state.orders.length;
       document.getElementById('bo-start-title').textContent = clean ? 'Empezar en limpio' : 'Número de ticket';
       document.getElementById('bo-start-clean').classList.toggle('hidden', !clean);
-      document.getElementById('bo-start-info').textContent = `Se quitan ${count(pos.sales.length, 'venta', 'ventas')} y ${count(pos.shifts.length, 'turno', 'turnos')}. Productos, inventario y platillos se quedan igual. Primero se descarga un respaldo, y después puedes regresarlo todo desde aquí.`;
+      document.getElementById('bo-start-info').textContent = `Se quitan todas las ventas y los turnos hechos hasta ahora. Productos, inventario y platillos se quedan igual. Primero se descarga un respaldo, y después puedes regresarlo todo desde aquí.`;
       document.getElementById('bo-start-orders').checked = false;
       document.getElementById('bo-start-orders-row').classList.toggle('hidden', !n);
       document.getElementById('bo-start-orders-text').textContent = `Quitar también ${n === 1 ? 'el pedido' : `los ${n} pedidos`} de la lista`;
@@ -5729,7 +6025,7 @@
       if (!Number.isInteger(n) || n < 1 || n > 9999999) { showToast('Escribe un número de ticket, sin puntos ni letras'); return; }
       const now = Date.now();
       if (!boStartClean) {
-        const top = Math.max(0, ...pos.sales.map(s => Number(s.number) || 0));
+        const top = posTopNumber();
         if (n <= top) { showToast(`Ya existe el ticket ${top}. Escribe uno más alto`); return; }
       } else {
         if (!boCloudReady()) return;
@@ -5883,6 +6179,20 @@
     const posOneSize = it => { const p = pos.products.find(x => x.id === it.productId); return !!p && posSizes(p).length === 1; };
     const posItemsText = items => items.map(posItemText).join(', ');
     let posSalesToday = getTodayIso();
+    // Un ticket que ya no está en el equipo se busca por número en la nube.
+    const posAskedNumbers = new Set();
+    let posFindTimer = null;
+    function posFindOld(q, found) {
+      clearTimeout(posFindTimer);
+      if (found || !/^\d{3,7}$/.test(q) || !window.cloudFindSale || !navigator.onLine || posAskedNumbers.has(q)) return false;
+      posFindTimer = setTimeout(async () => {
+        posAskedNumbers.add(q);
+        setTimeout(() => posAskedNumbers.delete(q), 60000);
+        try { const rows = await window.cloudFindSale(Number(q)); if (rows.length) posAddSales(rows); } catch (e) { console.warn('Buscar ticket:', e); }
+        if (currentSection === 'posventas') renderPosSales();
+      }, 600);
+      return true;
+    }
     function renderPosSales() {
       const input = document.getElementById('pos-sales-date');
       if (posSalesToday !== getTodayIso()) { // cambió el día con la app abierta
@@ -5900,12 +6210,13 @@
       if (q) {
         const exact = pos.sales.filter(s => /^\d+$/.test(q) && s.number === Number(q));
         list = (exact.length ? exact : pos.sales.filter(s => String(s.folio).toLowerCase().includes(q.toLowerCase()))).sort(byNew).slice(0, 30);
-        empty = 'No hay ningún ticket con ese número en los últimos 60 días.';
+        empty = posFindOld(q, exact.length > 0) ? 'Buscando…' : 'No hay ningún ticket con ese número.';
         stats.innerHTML = '';
       } else {
         const day = input.value;
         list = pos.sales.filter(s => posDayIso(s.createdAt) === day).sort(byNew);
-        empty = posSaleMethod ? `No hay ventas con ${posSaleMethod.toLowerCase()} este día.` : 'No hay ventas este día.';
+        const wait = posNeedDays(day, day);
+        empty = wait ? wait : posSaleMethod ? `No hay ventas con ${posSaleMethod.toLowerCase()} este día.` : 'No hay ventas este día.';
         const sold = list.filter(s => !s.canceled || s.refundedAt); // las canceladas de versiones viejas nunca contaron
         const back = pos.sales.filter(s => s.refundedAt && posDayIso(s.refundedAt) === day);
         const sum = (l, m) => l.filter(s => !m || s.method === m).reduce((t, s) => t + s.total, 0);
@@ -5948,8 +6259,14 @@
 
     posLoad();
     seedPosFixed();
+    window.posSalesReady = posLoadSaved();
     window.addEventListener('storage', e => {
-      if (e.key === POS_KEY) { posLoad(); seedPosFixed(); renderPosCurrent(); }
+      if (e.key !== POS_KEY && e.key !== POS_HOT_KEY) return;
+      const before = pos.sales, start = () => posStartAt();
+      posLoad();
+      pos.sales = posMergeSales(before, pos.sales).filter(s => !posBefore('posSales', s, start()) || pos.pending['posSales/' + s.id]);
+      seedPosFixed();
+      renderPosCurrent();
     });
   </script>
 
@@ -5957,7 +6274,7 @@
   <script type="module" onerror="cloudMissing()">
     import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.5/firebase-app.js";
     import { getAuth, onAuthStateChanged, signInWithEmailAndPassword, signOut } from "https://www.gstatic.com/firebasejs/10.12.5/firebase-auth.js";
-    import { getFirestore, doc, setDoc, deleteDoc, onSnapshot, collection, query, where, runTransaction, getDocs } from "https://www.gstatic.com/firebasejs/10.12.5/firebase-firestore.js";
+    import { getFirestore, doc, setDoc, deleteDoc, onSnapshot, collection, query, where, runTransaction, getDocs, serverTimestamp, orderBy, limit, writeBatch } from "https://www.gstatic.com/firebasejs/10.12.5/firebase-firestore.js";
 
     const LOCAL_ONLY_MODE = false;
     if (LOCAL_ONLY_MODE) {
@@ -6020,9 +6337,22 @@
       // Ventas más viejas que las que guarda el equipo, para el back office.
       window.cloudSales = async (a, b) => {
         const col = collection(db, "artifacts", "pueblito-app-e2a21", "public", "state", "posSales"), rows = new Map();
-        for (const field of ['createdAt', 'refundedAt']) (await getDocs(query(col, where(field, '>=', a), where(field, '<=', b)))).forEach(d => rows.set(d.id, d.data()));
+        for (const field of ['createdAt', 'refundedAt']) (await getDocs(query(col, where(field, '>=', a), where(field, '<=', b)))).forEach(d => rows.set(d.id, plainSale(d)));
         return [...rows.values()];
       };
+      // "subido" es la hora del servidor: con ella cada equipo pide solo lo que llegó después de lo último que bajó.
+      const plainSale = d => { const { subido, ...sale } = d.data(); return sale; };
+      const salesCol = () => collection(db, "artifacts", "pueblito-app-e2a21", "public", "state", "posSales");
+      window.cloudOldestSale = async () => (await getDocs(query(salesCol(), orderBy('createdAt'), limit(1)))).docs.map(plainSale)[0] || null;
+      window.cloudDropSales = async (ids, onStep) => {
+        for (let i = 0; i < ids.length; i += 400) {
+          const batch = writeBatch(db), part = ids.slice(i, i + 400);
+          part.forEach(id => batch.delete(doc(salesCol(), String(id))));
+          await batch.commit();
+          onStep(i + part.length);
+        }
+      };
+      window.cloudFindSale = async number => (await getDocs(query(collection(db, "artifacts", "pueblito-app-e2a21", "public", "state", "posSales"), where('number', '==', number), limit(5)))).docs.map(plainSale);
 
       window.saveInventoryItemToCloud = async (item, at) => {
         if (!item || !item.id) return;
@@ -6185,7 +6515,9 @@
       };
       window.pushPosToCloud = async (kind, record) => {
         try {
-          await setDoc(doc(posCol(kind), record.id), JSON.parse(JSON.stringify(record)));
+          const data = JSON.parse(JSON.stringify(record));
+          if (kind === 'posSales') data.subido = serverTimestamp();
+          await setDoc(doc(posCol(kind), record.id), data);
           window.posMarkSynced(kind, record.id, record.updatedAt);
         } catch (err) { posCloudError(err); }
       };
@@ -6198,33 +6530,40 @@
         posCloudError
       );
       onSnapshot(posCol('posProducts'), (snap) => { window.posApplyRemote('posProducts', snap.docs.map(d => d.data())); if (!snap.metadata?.fromCache) window.posCloudReady('posProducts'); }, posCloudError);
-      // Ventas: la primera vez se bajan los 60 días; después solo lo que cambió hace poco, para no gastar el límite diario del plan gratis.
-      const SALES_KEY = 'pueblito_ventas_bajadas_v1', DAY = 86400000;
-      let salesFull = 0, salesSeen = 0;
-      try { ({ full: salesFull = 0, seen: salesSeen = 0 } = JSON.parse(localStorage.getItem(SALES_KEY)) || {}); } catch (e) { /* se bajan completas */ }
-      const noteSales = (full) => {
-        salesSeen = Date.now();
-        if (full) salesFull = salesSeen;
-        try { localStorage.setItem(SALES_KEY, JSON.stringify({ full: salesFull, seen: salesSeen })); } catch (e) { /* la próxima vez se bajan completas */ }
+      // Ventas: un equipo nuevo baja las últimas dos semanas; después, solo lo que se subió desde la última vez.
+      // Lo más viejo se pide cuando alguien lo busca. Así no se gasta el límite diario del plan gratis.
+      const DAY = 86400000, MARGIN = 10 * 60000;
+      const salesFrom = () => Math.max(new Date(Date.now() - (window.posMetaNow().saved ? 14 : 2) * DAY).setHours(0, 0, 0, 0), window.posStartAt());
+      const salesCursor = docs => docs.reduce((n, d) => Math.max(n, d.data().subido?.toMillis?.() || 0), window.posMetaNow().cursor);
+      const loadSales = async () => {
+        const from = salesFrom(), all = (await getDocs(query(posCol('posSales'), where('createdAt', '>=', from)))).docs;
+        // Después de unas vacaciones, el último ticket dice en qué número va la cuenta.
+        const last = all.length ? [] : (await getDocs(query(posCol('posSales'), orderBy('createdAt', 'desc'), limit(1)))).docs;
+        window.posAddSales([...all, ...last].map(plainSale), { from, days: [], cursor: salesCursor([...all, ...last]) || 1 });
       };
-      // Tres días de margen: otro equipo pudo cobrar sin internet y subir después. Cada semana se revisa todo otra vez.
-      const loadAllSales = !salesSeen || Date.now() - salesFull > 7 * DAY || !window.posHasSales();
-      onSnapshot(
-        loadAllSales ? query(posCol('posSales'), where('createdAt', '>=', Math.max(Date.now() - 60 * DAY, window.posStartAt()))) : query(posCol('posSales'), where('updatedAt', '>=', salesSeen - 3 * DAY)),
-        (snap) => {
-          window.posApplyRemote('posSales', snap.docs.map(d => d.data()));
-          if (!snap.metadata?.fromCache) noteSales(loadAllSales);
-        },
-        posCloudError
-      );
-      // Al regresar lo anterior hacen falta todas, no solo las recientes.
-      window.posLoadAllSales = async () => {
-        try {
-          const all = await getDocs(query(posCol('posSales'), where('createdAt', '>=', Date.now() - 60 * DAY)));
-          window.posApplyRemote('posSales', all.docs.map(d => d.data()));
-          noteSales(true);
-        } catch (err) { salesFull = 0; noteSales(false); posCloudError(err); }
+      window.posLoadAllSales = () => loadSales().catch(posCloudError);
+      let salesWait = 5000, salesRetry = null;
+      const startSales = async () => {
+        await window.posSalesReady;
+        try { if (!window.posMetaNow().cursor || !window.posMetaNow().saved) await loadSales(); }
+        catch (err) {
+          if (navigator.onLine && err?.code !== 'unavailable') posCloudError(err); // sin internet no es un error: se vuelve a intentar
+          clearTimeout(salesRetry);
+          salesRetry = setTimeout(startSales, salesWait);
+          salesWait = Math.min(salesWait * 2, 300000);
+          return;
+        }
+        onSnapshot(
+          query(posCol('posSales'), where('subido', '>', new Date(window.posMetaNow().cursor - MARGIN))),
+          (snap) => {
+            const rows = snap.docs.map(plainSale);
+            window.posApplyRemote('posSales', rows);
+            if (!snap.metadata?.fromCache) window.posKeep(rows, { cursor: salesCursor(snap.docs) });
+          },
+          posCloudError
+        );
       };
+      startSales();
       };
     } catch (e) {
       console.warn('Firebase no pudo iniciar:', e);
@@ -6232,6 +6571,14 @@
       setSyncStatus('Local', 'bg-red-300', `Error inicio: ${msg}`);
       showToast(`Firebase: ${msg}`);
     }
+    }
+  </script>
+  <script>
+    // Guarda la página en el equipo para que abra también sin internet.
+    if ('serviceWorker' in navigator && location.protocol === 'https:') {
+      const keep = () => navigator.serviceWorker.controller?.postMessage(performance.getEntriesByType('resource').map(r => r.name));
+      navigator.serviceWorker.addEventListener('message', keep);
+      navigator.serviceWorker.register('sw.js').then(() => setTimeout(keep, 8000)).catch(e => console.warn('Sin internet:', e));
     }
   </script>
 </body>
